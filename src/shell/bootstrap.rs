@@ -43,6 +43,12 @@ pub fn run() {
             gpui_kit::init(cx);
             crate::app::paths::cleanup_ocr_cache();
             theme::sync_kit_theme(None, cx);
+            // gpui-kit 初始化时会把 Theme 的 font_family 定成 `.SystemUIFont`
+            // 的解析结果（Linux 上通常是 GPUI 自带字体栈里的 Noto Sans）。
+            // 这里再显式设一次系统默认字体，避免 Kit 组件用错字体。
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.font_family = theme::ui_font_family();
+            });
             cx.set_quit_mode(QuitMode::Explicit);
             // Info.plist 不设 LSUIElement，以便 Spotlight / 启动台能搜到；
             // 运行后再切 accessory，避免常驻 Dock。

@@ -68,6 +68,13 @@ tar = "0.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 x11rb = "0.13"
+# 读 fontconfig 的 sans-serif 首选族（Linux 界面字体跟随系统）。
+# 该 crate 已在依赖树里（经 zed-font-kit），这里只是直接引用其 FFI。
+# dlopen：运行时用 dlopen 加载 libfontconfig.so.1，不在链接期绑定，
+# 与 gpui 在 Linux 上启用 source-fontconfig-dlopen 的做法一致；
+# 否则 build.rs 会跑 pkg-config，在没有 pkg-config/fontconfig-dev 的
+# 环境（如 Windows / macOS 打包机）里直接失败。
+fontconfig = { package = "yeslogic-fontconfig-sys", version = "6", features = ["dlopen"] }
 
 # 截图：各平台原生工具；OCR 识别统一 RapidOCR（云端口子预留）
 
