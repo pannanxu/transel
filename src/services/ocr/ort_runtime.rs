@@ -184,7 +184,11 @@ pub fn download_and_load() -> Result<PathBuf> {
                 fs::copy(entry.path(), install_root().join(&name))?;
             }
         }
-    } else {
+    }
+
+    // 官方 Linux 归档中 libonnxruntime.so 是指向带版本库的符号链接，
+    // 上面的 file_type() 过滤会跳过它；目标缺失时跟随链接补复制主库。
+    if !dest.is_file() {
         fs::copy(&lib_src, &dest)?;
     }
 
