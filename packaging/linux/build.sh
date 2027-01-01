@@ -125,10 +125,21 @@ EOF
 chmod +x "${APPDIR}/AppRun"
 
 TOOL="${DIST_DIR}/appimagetool"
-if [[ ! -x "${TOOL}" ]]; then
-    echo "==> 下载 appimagetool"
-    curl -fsSL -o "${TOOL}" \
-        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+# 固定 release 版本并校验 SHA-256（GitHub Release API asset digest，1.9.1）；
+# 不再跟踪 `continuous` 这种始终漂移的 tag。
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+if [[ ! -f "${TOOL}" ]] || ! echo "${APPIMAGETOOL_SHA256}  ${TOOL}" | sha256sum -c - >/dev/null 2>&1; then
+    echo "==> 下载 appimagetool ${APPIMAGETOOL_VERSION} 并校验 SHA-256"
+    rm -f "${TOOL}" "${TOOL}.part"
+    curl -fsSL -o "${TOOL}.part" "${APPIMAGETOOL_URL}"
+    if ! echo "${APPIMAGETOOL_SHA256}  ${TOOL}.part" | sha256sum -c -; then
+        rm -f "${TOOL}.part"
+        echo "appimagetool SHA-256 校验失败，已删除下载文件" >&2
+        exit 1
+    fi
+    mv "${TOOL}.part" "${TOOL}"
     chmod +x "${TOOL}"
 fi
 

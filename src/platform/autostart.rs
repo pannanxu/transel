@@ -102,6 +102,26 @@ fn autostart_desktop_path() -> anyhow::Result<PathBuf> {
     Ok(config_dir.join("autostart/dev.transel.desktop"))
 }
 
+/// 按 freedesktop Desktop Entry 规范为 `Exec` 值加引号并转义，
+/// 避免可执行文件路径含空格/特殊字符时解析出错。
+#[cfg(target_os = "linux")]
+fn desktop_exec_quote(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('"');
+    for ch in path.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(target_os = "linux")]
 pub fn set_auto_start(enabled: bool) -> anyhow::Result<()> {
     let desktop_path = autostart_desktop_path()?;
@@ -117,7 +137,7 @@ pub fn set_auto_start(enabled: bool) -> anyhow::Result<()> {
              Terminal=false\n\
              StartupNotify=false\n\
              Categories=Utility;\n",
-            exe.to_string_lossy()
+            desktop_exec_quote(&exe.to_string_lossy())
         );
         if let Some(parent) = desktop_path.parent() {
             std::fs::create_dir_all(parent)?;

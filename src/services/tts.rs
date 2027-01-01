@@ -109,15 +109,6 @@ fn speak_system(opts: TtsOptions) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let rate = opts.rate.unwrap_or(0);
-        let ps = r#"
-Add-Type -AssemblyName System.Speech
-$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$r = [int]$args[1]
-if ($r -ne 0) { $s.Rate = [Math]::Max(-10, [Math]::Min(10, $r / 5)) }
-if ($args[2]) { try { $s.SelectVoice($args[2]) } catch {} }
-$s.Speak($args[0])
-$s.Dispose()
-"#;
         let voice = match opts.language.unwrap_or("").to_ascii_lowercase().as_str() {
             "zh" | "zh-cn" | "zh-hans" => "Microsoft Huihui Desktop",
             "zh-tw" | "zh-hant" => "Microsoft Hanhan Desktop",
@@ -126,31 +117,7 @@ $s.Dispose()
             "ko" => "Microsoft Heami Desktop",
             _ => "",
         };
-        let mut cmd = Command::new("powershell");
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps,
-            text,
-            &rate.to_string(),
-            voice,
-        ]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let out = cmd.output()?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "powershell TTS 失败: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        return Ok(());
+        return speak_windows(text, rate, voice);
     }
     #[cfg(target_os = "linux")]
     {
@@ -185,6 +152,65 @@ $s.Dispose()
         let _ = opts;
         anyhow::bail!("当前平台不支持 TTS");
     }
+}
+
+/// Windows 系统朗读（System.Speech）。
+///
+/// 安全要点：脚本是固定常量，朗读文本写入临时 UTF-8 文件后仅通过环境变量
+/// 传入路径，语速/音色同样走环境变量。**绝不能**把文本拼进 `-Command` 的
+/// 脚本字符串——`powershell.exe` 会把 `-Command` 之后的参数当作脚本文本执行，
+/// 用户选中/OCR 得到的文本可借此注入任意 PowerShell 命令。
+#[cfg(target_os = "windows")]
+fn speak_windows(text: &str, rate: i32, voice: &str) -> anyhow::Result<()> {
+    const PS_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$r = 0
+if ($env:TRANSEL_TTS_RATE) { $r = [int]$env:TRANSEL_TTS_RATE }
+if ($r -ne 0) { $s.Rate = [Math]::Max(-10, [Math]::Min(10, [int]($r / 5))) }
+if ($env:TRANSEL_TTS_VOICE) { try { $s.SelectVoice($env:TRANSEL_TTS_VOICE) } catch {} }
+$t = [System.IO.File]::ReadAllText($env:TRANSEL_TTS_TEXT_FILE, [System.Text.Encoding]::UTF8)
+$s.Speak($t)
+$s.Dispose()
+"#;
+    let dir = crate::app::paths::cache_dir().join("tts");
+    std::fs::create_dir_all(&dir)?;
+    let script_path = dir.join("speak.ps1");
+    std::fs::write(&script_path, PS_SCRIPT)?;
+    let text_path = dir.join(format!("speak-{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&text_path, text)?;
+
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(&script_path);
+    cmd.env("TRANSEL_TTS_TEXT_FILE", &text_path)
+        .env("TRANSEL_TTS_RATE", rate.to_string());
+    if !voice.is_empty() {
+        cmd.env("TRANSEL_TTS_VOICE", voice);
+    }
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output();
+    let _ = std::fs::remove_file(&text_path);
+    let out = out?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "powershell TTS 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
 }
 
 fn speak_volcano(opts: TtsOptions) -> anyhow::Result<()> {
@@ -392,28 +418,26 @@ fn play_audio_bytes(bytes: &[u8], ext: &str) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        let p = path.display().to_string().replace('\'', "''");
-        let ps = format!(
-            r#"
-$path = '{p}'
-if ($path.ToLower().EndsWith('.wav')) {{
+        // 脚本固定，路径只通过环境变量传入，不把路径拼进脚本字符串。
+        let ps = r#"
+$path = $env:TRANSEL_TTS_PATH
+if ($path.ToLower().EndsWith('.wav')) {
   (New-Object Media.SoundPlayer $path).PlaySync()
-}} else {{
+} else {
   Add-Type -AssemblyName PresentationCore
   $m = New-Object System.Windows.Media.MediaPlayer
   $m.Open([Uri]$path)
   $m.Play()
   $n = 0
-  while (-not $m.NaturalDuration.HasTimeSpan -and $n -lt 50) {{ Start-Sleep -Milliseconds 50; $n++ }}
-  if ($m.NaturalDuration.HasTimeSpan) {{
+  while (-not $m.NaturalDuration.HasTimeSpan -and $n -lt 50) { Start-Sleep -Milliseconds 50; $n++ }
+  if ($m.NaturalDuration.HasTimeSpan) {
     Start-Sleep -Milliseconds ([int]$m.NaturalDuration.TimeSpan.TotalMilliseconds + 200)
-  }} else {{
+  } else {
     Start-Sleep -Seconds 2
-  }}
+  }
   $m.Close()
-}}
-"#
-        );
+}
+"#;
         let mut cmd = Command::new("powershell");
         cmd.args([
             "-NoProfile",
@@ -422,9 +446,9 @@ if ($path.ToLower().EndsWith('.wav')) {{
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &ps,
+            ps,
         ]);
-        #[cfg(target_os = "windows")]
+        cmd.env("TRANSEL_TTS_PATH", &path);
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);

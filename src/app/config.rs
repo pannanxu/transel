@@ -145,17 +145,29 @@ fn new_backend_id() -> String {
 fn backend_params_openai(base: &str) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     m.insert("base".into(), base.trim_end_matches('/').to_string());
-    if let Some(k) = std::env::var("TRANSLATE_API_KEY")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
-        m.insert("key_ref".into(), secrets::ref_for_inline(&k));
-    }
     m.insert(
         "model".into(),
         std::env::var("TRANSLATE_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into()),
     );
     m
+}
+
+/// 把明文 key 写入钥匙串，并把配置中的 `key_ref` 指向它；
+/// 成功返回 `true`，失败返回 `false`（调用方决定是否保留明文，避免丢密钥）。
+fn store_secret_ref(entry: &mut BackendEntry, key: &str) -> bool {
+    let account = entry.secret_account();
+    match secrets::set(&account, key) {
+        Ok(()) => {
+            entry
+                .params
+                .insert("key_ref".into(), secrets::make_ref(&account));
+            true
+        }
+        Err(e) => {
+            log::warn!("写入钥匙串失败（backend={account}）: {e}");
+            false
+        }
+    }
 }
 
 fn default_ocr_backend() -> String {
@@ -700,10 +712,26 @@ impl Config {
         for b in self.backends.iter_mut() {
             b.ensure_id();
         }
+        // 旧版明文 `key` → 迁移进钥匙串，配置只保留 key_ref；
+        // 写入失败则保留明文，避免丢失密钥（下次加载会重试）。
+        for b in self.backends.iter_mut() {
+            let Some(plain) = b.params.get("key").cloned() else {
+                continue;
+            };
+            if plain.is_empty() {
+                continue;
+            }
+            if store_secret_ref(b, &plain) {
+                b.params.remove("key");
+            }
+        }
         self.absorb_legacy_env();
     }
 
     fn absorb_legacy_env(&mut self) {
+        let env_key = std::env::var("TRANSLATE_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty());
         if let Ok(base) = std::env::var("TRANSLATE_API_BASE")
             && !base.is_empty()
         {
@@ -719,13 +747,6 @@ impl Config {
                                 .unwrap_or_else(|_| "gpt-4o-mini".into()),
                         );
                     }
-                    if let Ok(k) = std::env::var("TRANSLATE_API_KEY")
-                        && !k.is_empty()
-                    {
-                        b.params
-                            .entry("key_ref".into())
-                            .or_insert_with(|| secrets::ref_for_inline(&k));
-                    }
                     found = true;
                 }
             }
@@ -739,6 +760,26 @@ impl Config {
                         true,
                     ),
                 );
+            }
+        }
+        // TRANSLATE_API_KEY：真实写入钥匙串并在配置里保存 key_ref；
+        // 已有密钥的条目不覆盖。
+        if let Some(k) = env_key {
+            for b in self.backends.iter_mut() {
+                if b.kind != BackendKind::OpenAiCompat {
+                    continue;
+                }
+                let has_key = b.params.get("key_ref").is_some_and(|r| !r.is_empty())
+                    || b.params.get("key").is_some_and(|r| !r.is_empty());
+                if has_key {
+                    continue;
+                }
+                if !store_secret_ref(b, &k) {
+                    log::warn!(
+                        "TRANSLATE_API_KEY 无法写入钥匙串，已跳过（backend={}）",
+                        b.secret_account()
+                    );
+                }
             }
         }
         if let Ok(target) = std::env::var("TRANSLATE_TARGET_LANG")

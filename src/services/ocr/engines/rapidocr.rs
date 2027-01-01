@@ -403,7 +403,7 @@ impl RapidOcrEngine {
                 let assets = spec.assets_for_pipeline(pipeline);
                 if assets
                     .iter()
-                    .all(|a| is_asset_present(&cache.asset_path(*a)))
+                    .all(|a| is_asset_verified(&cache.asset_path(*a), a))
                 {
                     return Some(spec);
                 }
@@ -438,11 +438,12 @@ impl RapidOcrEngine {
             let cache = ModelCache::new(Self::model_dir());
             let pipeline = PipelineConfig::without_cls(); // 截图一般正向，省一次分类
 
-            // 检查目标模型是否缺少完整本地资产
+            // 检查目标模型是否缺少完整本地资产（加载路径必须校验 SHA-256，
+            // 不只是看文件非空：防止缓存中的模型文件被替换）
             let missing: Vec<_> = target_spec
                 .assets_for_pipeline(pipeline)
                 .into_iter()
-                .filter(|a| !is_asset_present(&cache.asset_path(*a)))
+                .filter(|a| !is_asset_verified(&cache.asset_path(*a), a))
                 .collect();
 
             let (active_spec, actual_model_name) = if missing.is_empty() {

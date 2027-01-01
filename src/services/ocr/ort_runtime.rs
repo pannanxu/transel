@@ -3,14 +3,21 @@
 //! 默认不把 Runtime 静态链进安装包（Cargo `load-dynamic`）。
 //! 用户在设置中点击下载后，将 Microsoft 官方预编译库解压到缓存目录，
 //! 再在首次 OCR 前加载。
+//!
+//! 完整性：
+//! - 下载时边写边算 SHA-256，与内嵌的官方 release 资产哈希比对，不一致则删除重下；
+//! - 每次加载前都会重新校验缓存归档的 SHA-256，并从已校验的归档重新解压出库文件，
+//!   确保 `dlopen` 的二进制一定来自该归档（防止缓存目录中的库文件被替换）；
+//! - 归档哈希取自 GitHub Release API 的 asset `digest` 字段（v1.24.2）。
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 
 use crate::app::paths;
 
@@ -24,9 +31,9 @@ static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
 pub enum OrtStatus {
     /// 本平台无可用预编译包（例如较新的 Intel macOS）。
     Unsupported,
-    /// 缓存中尚无 dylib。
+    /// 缓存中尚无已校验的归档 / dylib。
     Missing,
-    /// 已下载，进程内尚未 `init_from`。
+    /// 缓存中已有归档与 dylib，进程内尚未 `init_from`（真正加载前会再校验归档哈希）。
     Downloaded,
     /// 已成功加载进当前进程。
     Ready,
@@ -37,6 +44,8 @@ struct Dist {
     asset: &'static str,
     /// 解压后主库相对路径（相对归档根目录）。
     lib_rel: &'static str,
+    /// 官方 release 资产 SHA-256（GitHub Release API asset `digest`，v1.24.2）。
+    sha256: &'static str,
 }
 
 fn dist_for_host() -> Option<Dist> {
@@ -44,22 +53,27 @@ fn dist_for_host() -> Option<Dist> {
         ("macos", "aarch64") => Some(Dist {
             asset: "onnxruntime-osx-arm64-1.24.2.tgz",
             lib_rel: "lib/libonnxruntime.dylib",
+            sha256: "0af4fa503e8ea285245b47ee42d0a7461b8156a81270857da0c1d4ecf858abde",
         }),
         ("linux", "x86_64") => Some(Dist {
             asset: "onnxruntime-linux-x64-1.24.2.tgz",
             lib_rel: "lib/libonnxruntime.so",
+            sha256: "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6",
         }),
         ("linux", "aarch64") => Some(Dist {
             asset: "onnxruntime-linux-aarch64-1.24.2.tgz",
             lib_rel: "lib/libonnxruntime.so",
+            sha256: "6715b3d19965a2a6981e78ed4ba24f17a8c30d2d26420dbed10aac7ceca0085e",
         }),
         ("windows", "x86_64") => Some(Dist {
             asset: "onnxruntime-win-x64-1.24.2.zip",
             lib_rel: "lib/onnxruntime.dll",
+            sha256: "8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0",
         }),
         ("windows", "aarch64") => Some(Dist {
             asset: "onnxruntime-win-arm64-1.24.2.zip",
             lib_rel: "lib/onnxruntime.dll",
+            sha256: "dd8180d98e5a0ead7ead99029acc80b86a8b905b9aba4cc978e388039bb5823b",
         }),
         _ => None,
     }
@@ -77,15 +91,21 @@ pub fn dylib_path() -> Option<PathBuf> {
     Some(install_root().join(Path::new(dist.lib_rel).file_name()?))
 }
 
+fn archive_path(dist: &Dist) -> PathBuf {
+    install_root().join(dist.asset)
+}
+
 pub fn status() -> OrtStatus {
-    if dist_for_host().is_none() {
+    let Some(dist) = dist_for_host() else {
         return OrtStatus::Unsupported;
-    }
+    };
     if LOADED.load(Ordering::SeqCst) {
         return OrtStatus::Ready;
     }
+    // 这里只做元数据检查（UI 频繁调用，不在此处反复算哈希）；
+    // 真正加载前会强制校验归档哈希并从归档重新解压。
     match dylib_path() {
-        Some(p) if p.is_file() => OrtStatus::Downloaded,
+        Some(p) if p.is_file() && archive_path(&dist).is_file() => OrtStatus::Downloaded,
         _ => OrtStatus::Missing,
     }
 }
@@ -99,20 +119,49 @@ pub fn status_label() -> &'static str {
     }
 }
 
-/// 若已下载则加载；未下载则返回错误（不自动联网）。
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 计算文件 SHA-256 并与期望值（十六进制，大小写不敏感）比较。
+fn verify_sha256(path: &Path, expected_hex: &str) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex_lower(&hasher.finalize());
+    Ok(actual.eq_ignore_ascii_case(expected_hex))
+}
+
+/// 若已下载且归档校验通过则加载；未下载/归档损坏则返回错误（不自动联网）。
 pub fn ensure_loaded() -> Result<()> {
     if LOADED.load(Ordering::SeqCst) {
         return Ok(());
     }
+    let dist = dist_for_host().context("当前平台不支持本地 ONNX Runtime")?;
     let path = dylib_path().context("当前平台不支持本地 ONNX Runtime")?;
-    if !path.is_file() {
+    let archive = archive_path(&dist);
+    if !archive.is_file() {
+        if path.is_file() {
+            // 旧版本只保留了解压后的库、没有归档：无法校验完整性，需重新下载一次。
+            bail!(
+                "ONNX Runtime 缺少用于完整性校验的归档（{}）。请在 设置 → OCR 重新下载本地 OCR 引擎。",
+                archive.display()
+            );
+        }
         bail!(
             "尚未下载 ONNX Runtime。请到设置 → OCR 点击「下载本地 OCR 引擎」。\n期望路径: {}",
             path.display()
         );
     }
     let _guard = DOWNLOAD_LOCK.lock();
-    load_from_locked(&path)
+    prepare_and_load(&dist, &archive, &path)
 }
 
 fn load_from_locked(path: &Path) -> Result<()> {
@@ -129,73 +178,48 @@ fn load_from_locked(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 下载并解压官方预编译库到缓存；若已存在则直接加载。
+/// 校验归档哈希 → 从归档重新解压库文件 → 加载。
+fn prepare_and_load(dist: &Dist, archive: &Path, dest: &Path) -> Result<()> {
+    if LOADED.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let ok = verify_sha256(archive, dist.sha256)
+        .with_context(|| format!("读取归档失败: {}", archive.display()))?;
+    if !ok {
+        // 归档损坏或被篡改：清掉归档与已解压的库，拒绝加载。
+        let _ = fs::remove_file(archive);
+        let _ = fs::remove_file(dest);
+        bail!(
+            "ONNX Runtime 归档 SHA-256 校验失败（{}），已删除损坏文件，请重新下载。",
+            archive.display()
+        );
+    }
+    extract_libs(dist, archive)?;
+    if !dest.is_file() {
+        bail!("解压后未找到 {}", dest.display());
+    }
+    load_from_locked(dest)
+}
+
+/// 下载并解压官方预编译库到缓存；若已存在则校验后直接加载。
 pub fn download_and_load() -> Result<PathBuf> {
     let dist = dist_for_host().context("当前平台不支持下载预编译 ONNX Runtime")?;
     let _guard = DOWNLOAD_LOCK.lock();
 
     let dest = dylib_path().expect("dist_for_host ok");
-    if dest.is_file() {
-        load_from_locked(&dest)?;
-        return Ok(dest);
+    let archive = archive_path(&dist);
+    let archive_ok = archive.is_file() && verify_sha256(&archive, dist.sha256).unwrap_or(false);
+    if !archive_ok {
+        let _ = fs::remove_file(&archive);
+        let url = format!(
+            "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{}",
+            dist.asset
+        );
+        log::info!("下载 ONNX Runtime: {url}");
+        download_file(&url, &archive, dist.sha256).with_context(|| format!("下载失败: {url}"))?;
     }
 
-    let url = format!(
-        "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{}",
-        dist.asset
-    );
-    log::info!("下载 ONNX Runtime: {url}");
-    let archive = install_root().join(dist.asset);
-    download_file(&url, &archive).with_context(|| format!("下载失败: {url}"))?;
-
-    let extract_dir = install_root().join("extract");
-    let _ = fs::remove_dir_all(&extract_dir);
-    fs::create_dir_all(&extract_dir)?;
-
-    if dist.asset.ends_with(".zip") {
-        #[cfg(windows)]
-        extract_zip(&archive, &extract_dir)?;
-        #[cfg(not(windows))]
-        bail!("zip 包仅在 Windows 目标上支持");
-    } else {
-        extract_tgz(&archive, &extract_dir)?;
-    }
-
-    // 归档根目录名通常与 asset stem 一致
-    let stem = dist.asset.trim_end_matches(".tgz").trim_end_matches(".zip");
-    let lib_src = extract_dir.join(stem).join(dist.lib_rel);
-    let lib_src = if lib_src.is_file() {
-        lib_src
-    } else {
-        find_named(&extract_dir, Path::new(dist.lib_rel).file_name().unwrap())?
-    };
-
-    // 一并拷贝同目录下的依赖（providers_shared 等）
-    if let Some(parent) = lib_src.parent() {
-        for entry in fs::read_dir(parent)? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
-            if !ty.is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.contains("onnxruntime") {
-                fs::copy(entry.path(), install_root().join(&name))?;
-            }
-        }
-    } else {
-        fs::copy(&lib_src, &dest)?;
-    }
-
-    let _ = fs::remove_file(&archive);
-    let _ = fs::remove_dir_all(&extract_dir);
-
-    if !dest.is_file() {
-        bail!("解压后未找到 {}", dest.display());
-    }
-
-    load_from_locked(&dest)?;
+    prepare_and_load(&dist, &archive, &dest)?;
     Ok(dest)
 }
 
@@ -208,7 +232,8 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
-fn download_file(url: &str, dest: &Path) -> Result<()> {
+/// 下载到 `.partial`，边写边算 SHA-256，校验通过才 rename 为正式文件。
+fn download_file(url: &str, dest: &Path, expected_sha256: &str) -> Result<()> {
     let partial = dest.with_extension("partial");
     let _ = fs::remove_file(&partial);
     let resp = ureq::get(url)
@@ -220,9 +245,67 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
     }
     let mut reader = resp.into_body().into_reader();
     let mut file = File::create(&partial)?;
-    io::copy(&mut reader, &mut file)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
     file.flush()?;
+    drop(file);
+
+    let actual = hex_lower(&hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(&partial);
+        bail!("下载文件 SHA-256 校验失败: 期望 {expected_sha256}, 实际 {actual}，已删除");
+    }
     fs::rename(&partial, dest)?;
+    Ok(())
+}
+
+/// 从已校验的归档解压并把库文件（含同目录依赖）复制到安装目录。
+fn extract_libs(dist: &Dist, archive: &Path) -> Result<()> {
+    let root = install_root();
+    let extract_dir = root.join("extract");
+    let _ = fs::remove_dir_all(&extract_dir);
+    fs::create_dir_all(&extract_dir)?;
+
+    if dist.asset.ends_with(".zip") {
+        #[cfg(windows)]
+        extract_zip(archive, &extract_dir)?;
+        #[cfg(not(windows))]
+        bail!("zip 包仅在 Windows 目标上支持");
+    } else {
+        extract_tgz(archive, &extract_dir)?;
+    }
+
+    // 归档根目录名通常与 asset stem 一致
+    let stem = dist.asset.trim_end_matches(".tgz").trim_end_matches(".zip");
+    let lib_src = extract_dir.join(stem).join(dist.lib_rel);
+    let lib_src = if lib_src.is_file() {
+        lib_src
+    } else {
+        find_named(&extract_dir, Path::new(dist.lib_rel).file_name().unwrap())?
+    };
+
+    // 一并拷贝同目录下的依赖（providers_shared 等）
+    let parent = lib_src.parent().context("归档内库文件路径异常")?;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().contains("onnxruntime") {
+            fs::copy(entry.path(), root.join(&name))?;
+        }
+    }
+
+    let _ = fs::remove_dir_all(&extract_dir);
     Ok(())
 }
 
@@ -249,7 +332,7 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         let mut outfile = File::create(&out)?;
-        io::copy(&mut file, &mut outfile)?;
+        std::io::copy(&mut file, &mut outfile)?;
     }
     Ok(())
 }
@@ -283,11 +366,28 @@ mod tests {
             Some(d) => {
                 assert!(d.asset.contains("onnxruntime"));
                 assert!(!d.lib_rel.is_empty());
+                assert_eq!(d.sha256.len(), 64, "dist 必须带 64 位十六进制 SHA-256");
             }
             None => {
                 // Intel macOS etc.
                 assert_eq!(status(), OrtStatus::Unsupported);
             }
         }
+    }
+
+    #[test]
+    fn verify_sha256_detects_mismatch() {
+        let dir = std::env::temp_dir().join(format!("transel-ort-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("data.bin");
+        std::fs::write(&f, b"hello onnxruntime").unwrap();
+        // SHA-256("hello onnxruntime")
+        let expected = "0bf519aff3b0e02f57e68aace06a53620f2176814ea6473721c423ee042f79c4";
+        assert!(verify_sha256(&f, expected).unwrap());
+        // 大小写不敏感
+        assert!(verify_sha256(&f, &expected.to_uppercase()).unwrap());
+        // 任意一处不符都必须失败
+        assert!(!verify_sha256(&f, "00").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

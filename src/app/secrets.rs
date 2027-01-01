@@ -1,11 +1,11 @@
 //! 系统钥匙串抽象：API Key 不再落盘到 JSON，只在钥匙串里保存。
 //!
 //! 设计：
-//! - 配置文件中 `key_ref` 字段是 `tr://<service>/<account>` 格式的占位符。
+//! - 配置文件中 `key_ref` 字段是 `tr://<service>/<account>` 格式的引用。
 //! - 真正取值时调 [`SecretStore::get`]，失败则视为"未配置"。
 //! - 写值用 [`SecretStore::set`]，同步删除用 [`SecretStore::delete`]。
-//! - 通过 [`ref_for_inline`] 可以把用户输入的明文包成同样格式的引用，
-//!   然后立即调用 [`SecretStore::set`] 落盘到钥匙串后返回引用，配置里只存引用。
+//! - 写入流程：先 [`SecretStore::set`] 落盘到钥匙串，再用 [`make_ref`] 生成
+//!   引用写入配置；配置里只存引用，不存明文。
 //!
 //! service 固定为 `dev.transel`；所有密钥合并进一条 `_vault` 记录，
 //! 避免启动时每个账号各弹一次钥匙串密码。进程内再缓存，只解锁一次。
@@ -46,12 +46,6 @@ pub fn parse_ref(r: &str) -> Option<(String, String)> {
 /// 生成 `key_ref` 字符串（service 固定，account 是后端 id）。
 pub fn make_ref(account: &str) -> String {
     format!("tr://{SERVICE}/{account}")
-}
-
-/// 将明文包装成 `key_ref`（仅占位；调用方必须随后 [`SecretStore::set`] 实际写入钥匙串）。
-pub fn ref_for_inline(inline: &str) -> String {
-    let _ = inline;
-    make_ref("inline")
 }
 
 /// 后端 id 标准化（与 [`crate::app::config::BackendKind::as_str`] 对齐）。
@@ -217,23 +211,28 @@ pub fn env_or_keyring(env_keys: &[&str], accounts: &[&str]) -> Option<String> {
     None
 }
 
-/// 从 [`crate::app::config::BackendEntry::params`] 取 key：先看 `key`（明文），
-/// 再看 `key_ref` 解析到钥匙串。优先级：`key` > `key_ref`。
+/// 从 [`crate::app::config::BackendEntry::params`] 取 key：优先 `key_ref`
+/// 解析到钥匙串；取不到时再回退到旧版明文 `key`（仅兼容尚未迁移的配置）。
 pub fn lookup_key(
     params: &std::collections::BTreeMap<String, String>,
     default_account: &str,
 ) -> Option<String> {
+    if let Some(r) = params.get("key_ref") {
+        let account = match parse_ref(r) {
+            Some((_svc, acc)) => acc,
+            // 旧格式/无法解析的引用：回退到默认账户查找
+            None => default_account.to_string(),
+        };
+        if let Ok(v) = store().get(&account)
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
     if let Some(inline) = params.get("key")
         && !inline.is_empty()
     {
         return Some(inline.clone());
-    }
-    if let Some(r) = params.get("key_ref") {
-        if let Some((_svc, acc)) = parse_ref(r) {
-            return store().get(&acc).ok();
-        }
-        // 旧 inline 占位：在这种情况下我们允许回退到默认账户查找
-        return store().get(default_account).ok();
     }
     None
 }

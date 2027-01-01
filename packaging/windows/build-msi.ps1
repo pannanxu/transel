@@ -24,8 +24,8 @@ function Get-AppVersion {
 function Resolve-BinDir([string]$TargetName) {
     $dir = "target/$TargetName/release"
     if (Test-Path "$dir/transel.exe") { return $dir }
-    $host = (rustc -vV | Select-String "^host:").ToString().Split(" ", 2)[1]
-    if ($TargetName -eq $host -and (Test-Path "target/release/transel.exe")) {
+    $hostTriple = (rustc -vV | Select-String "^host:").ToString().Split(" ", 2)[1]
+    if ($TargetName -eq $hostTriple -and (Test-Path "target/release/transel.exe")) {
         return "target/release"
     }
     throw "找不到 $dir/transel.exe，请先 cargo build --release --target $TargetName"
@@ -60,19 +60,38 @@ Compress-Archive -Path "$Staging/bin/*" -DestinationPath $ZipPath
 function Ensure-Wix {
     $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
     if ($candle) { return }
-    $local = Join-Path $DistDir "wix/candle.exe"
-    if (Test-Path $local) {
-        $env:Path = "$(Join-Path $DistDir 'wix');$env:Path"
-        return
+
+    # 官方 WiX 3.14.1 安装包；SHA-256 取自 microsoft/winget-pkgs 清单
+    # manifests/w/WiXToolset/WiXToolset/3.14.1.8722/WiXToolset.WiXToolset.installer.yaml
+    $exeName = "wix314.exe"
+    $exePath = Join-Path $DistDir $exeName
+    $url = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314.exe"
+    $expectedSha256 = "6BF6D03D6923D9EF827AE1D943B90B42B8EBB1B0F68EF6D55F868FA34C738A29"
+
+    Write-Host "==> 下载并校验 WiX 3.14.1 安装包"
+    if (Test-Path $exePath) { Remove-Item $exePath -Force }
+    Invoke-WebRequest -Uri $url -OutFile $exePath
+    $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $exePath).Hash
+    if ($actualSha256 -ne $expectedSha256) {
+        Remove-Item $exePath -Force -ErrorAction SilentlyContinue
+        throw "WiX 安装包 SHA-256 校验失败: 期望 $expectedSha256, 实际 $actualSha256"
     }
-    Write-Host "==> 下载 WiX 3.14 二进制"
-    $zip = Join-Path $DistDir "wix314-binaries.zip"
-    $url = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
-    Invoke-WebRequest -Uri $url -OutFile $zip
-    $wixDir = Join-Path $DistDir "wix"
-    if (Test-Path $wixDir) { Remove-Item $wixDir -Recurse -Force }
-    Expand-Archive -Path $zip -DestinationPath $wixDir
-    $env:Path = "$wixDir;$env:Path"
+
+    Write-Host "==> 静默安装 WiX 3.14.1（需要管理员权限）"
+    $proc = Start-Process -FilePath $exePath -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
+
+    $candidates = @()
+    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} "WiX Toolset v3.14\bin") }
+    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "WiX Toolset v3.14\bin") }
+    foreach ($dir in $candidates) {
+        if (Test-Path (Join-Path $dir "candle.exe")) {
+            $env:Path = "$dir;$env:Path"
+            break
+        }
+    }
+    if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
+        throw "WiX 安装后仍找不到 candle.exe（安装程序退出码 $($proc.ExitCode)）"
+    }
 }
 
 try {
